@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local project folders
+startingpoint/
+
+# OS
+.DS_Store
+Thumbs.db
