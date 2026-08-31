@@ -7,5 +7,5 @@ from ui_components import render_nhd_sidebar, render_nhd_workflow
 st.title("🔬 NHD samples")
 st.caption(NHD_MODE.description)
 
-norm, depth_min, depth_max, auto_start, fallback_row = render_nhd_sidebar()
-render_nhd_workflow(norm, auto_start, fallback_row, depth_min, depth_max)
+settings = render_nhd_sidebar(NHD_MODE)
+render_nhd_workflow(NHD_MODE, settings)

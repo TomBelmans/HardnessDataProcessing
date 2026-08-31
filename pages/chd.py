@@ -2,10 +2,10 @@
 import streamlit as st
 
 from processing import CHD_MODE
-from ui_components import render_chd_sidebar, render_chd_workflow
+from ui_components import render_hardness_sidebar, render_hardness_workflow
 
 st.title("🔬 CHD samples")
 st.caption(CHD_MODE.description)
 
-threshold, depth_min, depth_max, auto_start, fallback_row = render_chd_sidebar()
-render_chd_workflow(threshold, depth_min, depth_max, auto_start, fallback_row)
+settings = render_hardness_sidebar(CHD_MODE)
+render_hardness_workflow(CHD_MODE, settings)

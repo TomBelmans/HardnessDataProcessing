@@ -1,34 +1,37 @@
 """
 processing.py
 =============
-Pure data-processing logic — no Streamlit.
+Pure calculations. No Streamlit, no Excel, no screen output.
+
+Every function here takes DataFrames and numbers and returns DataFrames,
+numbers, or small result objects. That keeps this file easy to read and lets
+each calculation be checked on its own, without starting the web interface.
+
+Where does what live?
+  processing.py     calculations          <- you are here
+  export.py         Excel report
+  ui_components.py  everything on screen
+  labels.py         all user-facing text
 
 Sections:
-  1. Constants & configuration
-  2. Data model  (HardnessMode dataclass + mode instances)
-  3. Data loading
-  4. Calculations  (CHD / SHD / NHD depth, stats, core hardness)
-  5. NHD-specific  (ISO / DIN threshold)
-  6. Excel export
-  7. Helpers
+  1. Configuration
+  2. Measurement modes
+  3. HV to HRC conversion
+  4. Data loading
+  5. Result objects
+  6. Depth and hardness calculations
+  7. NHD calculations (ISO / DIN)
 """
 
-import io
 from dataclasses import dataclass
-
+from typing import NamedTuple
+import math
 import numpy as np
 import pandas as pd
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
 
 # =============================================================================
-# 1. CONSTANTS
+# 1. CONFIGURATION
 # =============================================================================
-
-# Sentinel strings used in UI dropdowns
-NO_SHEET   = "— not selected —"
-NO_FILE    = "— select file —"
-CHOOSE_OWN = "— custom name —"
 
 SAMPLE_LOCATIONS = [
     "Representative test bar",
@@ -41,10 +44,15 @@ SAMPLE_LOCATIONS = [
     "Other",
 ]
 
-# Locations that use CHD × 5 for core hardness (instead of × 3)
+# Locations measured in the tooth root. These use a larger core factor.
 ROOT_LOCATIONS = {"right root", "left root"}
 
-# Qness export: column index → internal name (files have no header row)
+# Core hardness is evaluated at CHD x factor.
+CORE_FACTOR_ROOT = 5
+CORE_FACTOR_OTHER = 3
+
+# Qness export: column index -> internal name (the files have no header row).
+# Adjust these indices if your Qness export uses a different column order.
 COLUMN_NAMES = {
     0: "Iteration",
     1: "Hardness_HV",
@@ -55,42 +63,74 @@ COLUMN_NAMES = {
     6: "Y",
 }
 
-# Human-readable labels shown in the UI
-COLUMN_LABELS = {
-    "Iteration":     "Sequence number",
-    "Hardness_HV":   "Hardness (HV)",
-    "Indent_load":   "Indent load",
-    "Depth":         "Distance from edge (mm)",
-    "Indent_spacing":"X distance from reference",
-    "X":             "Relative X position",
-    "Y":             "Relative Y position",
-    "Sample_count":  "Number of measurements",
-}
+# Columns that must be numeric before we can calculate anything
+NUMERIC_COLUMNS = ("Depth", "Hardness_HV", "X", "Y", "Indent_spacing", "Iteration")
 
-# NHD norm constants
-NHD_NORM_ISO        = "ISO"
-NHD_NORM_DIN        = "DIN"
-NHD_ISO_THRESHOLD   = 400.0
-NHD_DIN_CORE_DEPTHS = (2.0, 2.5, 3.0)   # mm
-NHD_DIN_CORE_OFFSET = 50.0              # HV added to core hardness
-NHD_CORE_LABELS     = {2.0: "HV @ 2 mm", 2.5: "HV @ 2.5 mm", 3.0: "HV @ 3 mm"}
+# --- NHD norms ---------------------------------------------------------------
+NHD_NORM_ISO = "ISO"
+NHD_NORM_DIN = "DIN"
+NHD_ISO_THRESHOLD = 400.0               # HV, fixed by the ISO norm
+NHD_DIN_CORE_DEPTHS = (2.0, 2.5, 3.0)   # mm, where DIN measures core hardness
+NHD_DIN_CORE_OFFSET = 50.0              # HV added to the core hardness
+NHD_DIN_THRESHOLD_STEP = 10.0           # HV, DIN threshold rounded to nearest 10
+
+# ISO 18203:2016 Table 1 — recommended SHD hardness limit from min. surface hardness.
+# Each row: (min HV inclusive, max HV inclusive, hardness limit HV).
+ISO_18203_SHD_TABLE: tuple[tuple[int, int, int], ...] = (
+    (300, 330, 250),
+    (335, 355, 275),
+    (360, 385, 300),
+    (390, 420, 325),
+    (425, 455, 350),
+    (460, 480, 375),
+    (485, 515, 400),
+    (520, 545, 425),
+    (550, 575, 450),
+    (580, 605, 475),
+    (610, 635, 500),
+    (640, 665, 525),
+    (670, 705, 550),
+    (710, 730, 575),
+    (735, 765, 600),
+    (770, 795, 625),
+    (800, 835, 650),
+    (840, 865, 675),
+)
+ISO_18203_SHD_MIN_HV = ISO_18203_SHD_TABLE[0][0]
+ISO_18203_SHD_MAX_HV = ISO_18203_SHD_TABLE[-1][1]
+ISO_18203_SHD_DEFAULT_MIN_HV = 550
 
 
 # =============================================================================
-# 2. DATA MODEL
+# 2. MEASUREMENT MODES
 # =============================================================================
 
 @dataclass(frozen=True)
 class HardnessMode:
-    """Defines the behaviour for one hardness measurement type."""
-    key: str              # Short identifier, used as Streamlit session-state prefix
+    """
+    Describes one measurement type. CHD and SHD share the same workflow and
+    differ only in the values below, so adding a similar mode means adding a
+    HardnessMode here -- no new workflow code.
+    """
+    key: str                 # short id, also used as the session-state prefix
     title: str
-    threshold_label: str  # Label shown next to the threshold input
-    depth_column: str     # Column name used for the depth result in the summary table
-    show_root: bool       # Show the root checkbox (CHD only)
-    include_core: bool    # Calculate and display core hardness
+    threshold_label: str     # label next to the threshold input
+    depth_column: str        # column name for the depth result in the summary
+    show_root: bool          # show the root checkbox (CHD only)
+    include_core: bool       # calculate and display core hardness
     export_filename: str
     description: str
+    threshold_default: int = 550
+    depth_min_default: float = 0.0
+    depth_max_default: float = 5.0
+    # When True the threshold is not typed in, but looked up in ISO 18203
+    # Table 1 from a specified minimum surface hardness.
+    use_iso_18203_limit: bool = False
+
+    @property
+    def label(self) -> str:
+        """Short uppercase name used in headings and chart markers."""
+        return self.key.upper()
 
 
 CHD_MODE = HardnessMode(
@@ -102,17 +142,25 @@ CHD_MODE = HardnessMode(
     include_core=True,
     export_filename="report_chd.xlsx",
     description="Calculate CHD, surface hardness, and core hardness for carburised samples.",
+    threshold_default=550,
+    depth_max_default=5.0,
 )
 
 SHD_MODE = HardnessMode(
     key="shd",
     title="SHD — Surface Hardening Depth",
-    threshold_label="SHD threshold (HV)",
+    threshold_label="Hardness limit (HV)",
     depth_column="SHD (mm)",
     show_root=False,
     include_core=False,
     export_filename="report_shd.xlsx",
-    description="Calculate SHD and surface hardness for induction-hardened samples.",
+    description=(
+        "Calculate SHD and surface hardness for induction-hardened samples. "
+        "The hardness limit follows ISO 18203:2016 Table 1 from the minimum surface hardness."
+    ),
+    threshold_default=450,
+    depth_max_default=5.0,
+    use_iso_18203_limit=True,
 )
 
 NHD_MODE = HardnessMode(
@@ -124,25 +172,98 @@ NHD_MODE = HardnessMode(
     include_core=False,
     export_filename="report_nhd.xlsx",
     description=(
-        "NHD per ISO (400 HV fixed) or DIN (core hardness at 2 / 2.5 / 3 mm + 50 HV). "
+        "NHD per ISO (400 HV fixed) or DIN (core hardness at 2 / 2.5 / 3 mm + 50 HV, "
+        "rounded to the nearest 10 HV). "
         "Each sample requires a surface file (3 indents) and a profile file."
     ),
+    depth_min_default=0.2,
+    depth_max_default=0.4,
 )
 
 
 # =============================================================================
-# 3. DATA LOADING
+# 3. HV TO HRC CONVERSION
+# =============================================================================
+# Reproduces the conversion used in the lab Excel workbook:
+#
+#   =IF(AND(HV>80,5; HV<955,5);
+#       -1,31031796403352E-15*HV^6 + 4,79578103159063E-12*HV^5
+#       - 7,21935528323299E-09*HV^4 + 0,0000058011063950519*HV^3
+#       - 0,00273422762327684*HV^2 + 0,811591942224873*HV - 76,533188311938;
+#       NA())
+#
+# The polynomial is a curve fit, so it is only meaningful inside the range it
+# was fitted for. Outside it we return nothing, exactly like the NA() branch.
+
+HV_TO_HRC_COEFFICIENTS = (
+    -1.31031796403352e-15,   # HV^6
+     4.79578103159063e-12,   # HV^5
+    -7.21935528323299e-09,   # HV^4
+     5.80110639505190e-06,   # HV^3
+    -2.73422762327684e-03,   # HV^2
+     8.11591942224873e-01,   # HV
+    -7.65331883119380e+01,   # constant
+)
+
+# The guard built into the Excel formula itself.
+HV_TO_HRC_MIN = 80.5
+HV_TO_HRC_MAX = 955.5
+
+# Rockwell C is only defined from roughly 20 HRC upward (ISO 18265 / ASTM E140).
+# Below that the polynomial still produces a number, but a meaningless one -- it
+# turns negative for soft material. Reporting nothing beats reporting a wrong
+# value, so anything under this is left empty.
+HRC_MIN_REPORTABLE = 20.0
+
+HRC_COLUMN = "Hardness_HRC"
+
+
+def hv_to_hrc(hardness_hv) -> float | None:
+    """
+    Convert a Vickers hardness (HV) to Rockwell C (HRC).
+
+    Returns None, leaving the value empty, when either guard rejects it:
+      - outside 80.5 < HV < 955.5, where the curve fit does not apply at all;
+      - below 20 HRC (about 237 HV), where Rockwell C is not a defined scale.
+
+    Rounded to one decimal, as HRC is reported.
+    """
+    if hardness_hv is None:
+        return None
+    value = float(hardness_hv)
+    if np.isnan(value) or not (HV_TO_HRC_MIN < value < HV_TO_HRC_MAX):
+        return None
+
+    hrc = round(float(np.polyval(HV_TO_HRC_COEFFICIENTS, value)), 1)
+    return hrc if hrc >= HRC_MIN_REPORTABLE else None
+
+
+def add_hrc_column(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Add a Hardness_HRC column directly after Hardness_HV.
+
+    Every row is converted from the HV value on that same row. For rows that
+    hold an average (the per-depth table), that means the average is converted
+    -- not the other way around, since the conversion is not linear.
+    """
+    if "Hardness_HV" not in df.columns or HRC_COLUMN in df.columns:
+        return df
+    result = df.copy()
+    converted = pd.to_numeric(result["Hardness_HV"].map(hv_to_hrc), errors="coerce")
+    result.insert(result.columns.get_loc("Hardness_HV") + 1, HRC_COLUMN, converted)
+    return result
+
+
+# =============================================================================
+# 4. DATA LOADING
 # =============================================================================
 
-def load_uploaded_files(uploaded_files) -> tuple[dict[str, bytes], dict[str, list[str]]]:
-    """Read all Streamlit-uploaded files into memory and list their sheet names."""
-    file_bytes:  dict[str, bytes]      = {}
-    file_sheets: dict[str, list[str]]  = {}
-    for f in uploaded_files:
-        data = f.read()
-        file_bytes[f.name]  = data
-        file_sheets[f.name] = pd.ExcelFile(io.BytesIO(data)).sheet_names
-    return file_bytes, file_sheets
+class LoadedSheet(NamedTuple):
+    """Result of reading one measurement sheet."""
+    measurements: pd.DataFrame   # every individual indent, sorted by depth
+    per_depth: pd.DataFrame      # measurements averaged per unique depth
+    start_row: int               # 1-based Excel row where the data begins
+    note: str                    # how that start row was determined
 
 
 def find_data_start(df_raw: pd.DataFrame, auto: bool, fallback_row: int) -> tuple[int, str]:
@@ -150,7 +271,7 @@ def find_data_start(df_raw: pd.DataFrame, auto: bool, fallback_row: int) -> tupl
     Return the 0-based row index where measurement data begins.
 
     Auto mode  : scans column 0 for the first value equal to 1 (sequence number).
-    Manual mode: uses fallback_row (1-based Excel row number).
+    Manual mode: uses fallback_row (a 1-based Excel row number).
     Returns (index, human-readable description).
     """
     if auto:
@@ -161,49 +282,38 @@ def find_data_start(df_raw: pd.DataFrame, auto: bool, fallback_row: int) -> tupl
             except (TypeError, ValueError):
                 continue
 
-    idx = fallback_row - 1
     reason = (
         "manually set"
         if not auto
         else f"sequence nr. 1 not found — falling back to row {fallback_row}"
     )
-    return idx, reason
+    return fallback_row - 1, reason
+
+
+def _rename_by_index(df: pd.DataFrame) -> pd.DataFrame:
+    """Give the raw columns their internal names, based on column position."""
+    rename = {df.columns[i]: name for i, name in COLUMN_NAMES.items() if i < len(df.columns)}
+    return df.rename(columns=rename)
 
 
 def read_raw_sheet(excel_bytes, sheet_name: str) -> pd.DataFrame:
     """Read a full sheet without assuming a header row. Index = Excel row numbers."""
     df = pd.read_excel(excel_bytes, sheet_name=sheet_name, header=None)
     df.index = pd.Index(range(1, len(df) + 1), name="Excel row")
-    rename = {df.columns[i]: COLUMN_NAMES[i] for i in range(min(len(df.columns), len(COLUMN_NAMES)))}
-    return df.rename(columns=rename)
+    return _rename_by_index(df)
 
 
-def process_sheet(
-    excel_bytes,
-    sheet_name: str,
-    auto_start: bool,
-    fallback_row: int,
-) -> tuple[pd.DataFrame, pd.DataFrame, int, str]:
-    """
-    Load and process one measurement sheet.
-
-    Returns:
-        df_measurements  All individual indent rows, sorted by depth then sequence.
-        df_per_depth     Measurements averaged per unique depth value.
-        excel_start_row  1-based Excel row where data begins.
-        detection_note   Description of how the start row was determined.
-    """
+def process_sheet(excel_bytes, sheet_name: str, auto_start: bool, fallback_row: int) -> LoadedSheet:
+    """Load one measurement sheet and prepare it for calculation."""
     df_raw = pd.read_excel(excel_bytes, sheet_name=sheet_name, header=None)
     start_idx, note = find_data_start(df_raw, auto_start, fallback_row)
 
     if not (0 <= start_idx < len(df_raw)):
         raise ValueError(f"Start row {start_idx + 1} is out of range (sheet has {len(df_raw)} rows).")
 
-    df = df_raw.iloc[start_idx:].reset_index(drop=True)
-    rename = {df.columns[i]: name for i, name in COLUMN_NAMES.items() if i < len(df.columns)}
-    df = df.rename(columns=rename)
+    df = _rename_by_index(df_raw.iloc[start_idx:].reset_index(drop=True))
 
-    for col in ("Depth", "Hardness_HV", "X", "Y", "Indent_spacing", "Iteration"):
+    for col in NUMERIC_COLUMNS:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
@@ -211,12 +321,12 @@ def process_sheet(
     if df.empty:
         raise ValueError("No valid measurement rows found after loading.")
 
-    df_measurements = df.sort_values(["Depth", "Iteration"], na_position="last").reset_index(drop=True)
-    df_per_depth    = _average_per_depth(df_measurements)
-    return df_measurements, df_per_depth, start_idx + 1, note
+    measurements = df.sort_values(["Depth", "Iteration"], na_position="last").reset_index(drop=True)
+    per_depth = average_per_depth(measurements)
+    return LoadedSheet(add_hrc_column(measurements), per_depth, start_idx + 1, note)
 
 
-def _average_per_depth(df: pd.DataFrame) -> pd.DataFrame:
+def average_per_depth(df: pd.DataFrame) -> pd.DataFrame:
     """Average hardness (and positions) across all indents at the same depth."""
     agg: dict = {
         "Hardness_HV":  ("Hardness_HV", "mean"),
@@ -233,377 +343,402 @@ def _average_per_depth(df: pd.DataFrame) -> pd.DataFrame:
     for col in ("X", "Y", "Indent_spacing"):
         if col in result.columns:
             result[col] = result[col].round(2)
-    return result.sort_values("Depth").reset_index(drop=True)
+    result = result.sort_values("Depth").reset_index(drop=True)
+    return add_hrc_column(result)
 
 
 # =============================================================================
-# 4. CALCULATIONS
+# 5. RESULT OBJECTS
 # =============================================================================
+# These replace the label-keyed dictionaries this code used to return.
+# Attribute access (stats.core.hardness) fails loudly on a typo, where a
+# dictionary lookup would silently hand back None.
+
+@dataclass(frozen=True)
+class CoreHardness:
+    """Core hardness for one sample, evaluated at CHD x factor."""
+    is_root: bool
+    factor: int
+    required_depth: float | None = None
+    max_measured_depth: float | None = None
+    hardness: float | None = None
+    reaches_core: bool | None = None
+    note: str | None = None
+
+    @property
+    def hardness_hrc(self) -> float | None:
+        """Core hardness converted to HRC, or None outside the valid range."""
+        return hv_to_hrc(self.hardness)
+
+
+@dataclass(frozen=True)
+class SampleStats:
+    """Summary statistics for one measured profile."""
+    surface_hardness: float | None = None
+    spread: float | None = None
+    st_dev: float | None = None
+    point_count: int = 0
+    core: CoreHardness | None = None   # None when the mode has no core hardness
+
+    @property
+    def surface_hardness_hrc(self) -> float | None:
+        """Surface hardness converted to HRC, or None outside the valid range."""
+        return hv_to_hrc(self.surface_hardness)
+
+
+@dataclass(frozen=True)
+class SurfaceStats:
+    """Surface hardness from a dedicated surface file (NHD)."""
+    hardness: float | None = None
+    count: int = 0
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @property
+    def hardness_hrc(self) -> float | None:
+        """Surface hardness converted to HRC, or None outside the valid range."""
+        return hv_to_hrc(self.hardness)
+
+
+@dataclass(frozen=True)
+class NhdCoreHardness:
+    """DIN core hardness: the interpolated values and their average."""
+    hardness: float | None
+    per_depth: dict[float, float | None]
+    count: int
+
+
+@dataclass(frozen=True)
+class NhdThreshold:
+    """The NHD threshold for one sample, plus how it was determined."""
+    norm: str
+    threshold: float | None
+    core_hardness: float | None
+    note: str
+    core: NhdCoreHardness | None = None
+
+
+# =============================================================================
+# 6. DEPTH AND HARDNESS CALCULATIONS
+# =============================================================================
+
+def _clean_profile(df: pd.DataFrame) -> pd.DataFrame:
+    """Depth/hardness pairs only, no gaps, sorted shallow to deep."""
+    return (
+        df[["Depth", "Hardness_HV"]]
+        .dropna()
+        .sort_values("Depth")
+        .reset_index(drop=True)
+    )
+
+
+def _round_or_none(value, digits: int = 1) -> float | None:
+    """Round a value, turning None and NaN into None."""
+    if value is None:
+        return None
+    value = float(value)
+    return None if np.isnan(value) else round(value, digits)
+
+
+def _round_to_nearest(value: float, step: float) -> float:
+    """Round a positive value to the nearest multiple of step (halves go up)."""
+    return float(math.floor(value / step + 0.5) * step)
+
+
+@dataclass(frozen=True)
+class ShdHardnessLimit:
+    """ISO 18203:2016 Table 1 lookup: min. surface hardness → SHD hardness limit."""
+    min_surface_hardness: float
+    hardness_limit: float | None
+    band_low: int | None
+    band_high: int | None
+    note: str
+
+    @property
+    def band_label(self) -> str | None:
+        """The table range, e.g. '550 to 575 HV', or None when out of range."""
+        if self.band_low is None or self.band_high is None:
+            return None
+        return f"{self.band_low} to {self.band_high} HV"
+
+
+def iso_18203_shd_hardness_limit(min_surface_hardness: float) -> ShdHardnessLimit:
+    """
+    Look up the SHD hardness limit from ISO 18203:2016 Table 1.
+
+    Table bands are 5 HV apart; values that fall in those gaps are matched
+    after rounding to the nearest 5 HV (the usual Vickers reporting step).
+    """
+    hv = float(min_surface_hardness)
+
+    def _match(value: float) -> tuple[int, int, int] | None:
+        for low, high, limit in ISO_18203_SHD_TABLE:
+            if low <= value <= high:
+                return low, high, limit
+        return None
+
+    row = _match(hv)
+    if row is None:
+        row = _match(_round_to_nearest(hv, 5.0))
+
+    if row is None:
+        return ShdHardnessLimit(
+            min_surface_hardness=hv,
+            hardness_limit=None,
+            band_low=None,
+            band_high=None,
+            note=(
+                f"{hv:g} HV is outside ISO 18203:2016 Table 1 "
+                f"({ISO_18203_SHD_MIN_HV}–{ISO_18203_SHD_MAX_HV} HV)."
+            ),
+        )
+
+    low, high, limit = row
+    return ShdHardnessLimit(
+        min_surface_hardness=hv,
+        hardness_limit=float(limit),
+        band_low=low,
+        band_high=high,
+        note=(
+            f"ISO 18203:2016 Table 1: minimum surface hardness {low} to {high} HV "
+            f"→ hardness limit {limit} HV."
+        ),
+    )
+
 
 def calculate_hardness_depth(df: pd.DataFrame, threshold: float) -> float:
     """
-    Calculate CHD / SHD / NHD via linear interpolation.
+    Calculate CHD / SHD / NHD by linear interpolation.
 
-    Finds the deepest point where hardness is still above the threshold.
-    Returns the depth in mm, or NaN if it cannot be determined.
+    Finds the first point that drops below the threshold and interpolates
+    between it and the point before it. Returns the depth in mm, or NaN when
+    it cannot be determined.
     """
-    clean = df[["Depth", "Hardness_HV"]].dropna().sort_values("Depth").reset_index(drop=True)
+    clean = _clean_profile(df)
     if clean.empty:
         return float("nan")
 
     below = clean[clean["Hardness_HV"] < threshold]
     if below.empty:
-        # Hardness never drops below threshold — return the maximum measured depth
+        # Hardness never drops below the threshold: report the deepest measurement
         return float(clean["Depth"].max())
 
     idx = below.index[0]
     if idx == 0:
-        return float("nan")  # First indent already below threshold
+        return float("nan")  # the very first indent is already below the threshold
 
     d1, h1 = clean.loc[idx - 1, "Depth"], clean.loc[idx - 1, "Hardness_HV"]
-    d2, h2 = clean.loc[idx,     "Depth"], clean.loc[idx,     "Hardness_HV"]
+    d2, h2 = clean.loc[idx, "Depth"], clean.loc[idx, "Hardness_HV"]
     if h2 == h1:
         return float("nan")
     return round(d1 + (threshold - h1) * (d2 - d1) / (h2 - h1), 3)
 
 
-def _interpolate_at_depth(df: pd.DataFrame, target: float) -> float:
-    """Linearly interpolate hardness at a specific depth."""
-    clean = df[["Depth", "Hardness_HV"]].dropna().sort_values("Depth").reset_index(drop=True)
+def interpolate_at_depth(df: pd.DataFrame, target: float) -> float:
+    """
+    Linearly interpolate the hardness at one specific depth.
+
+    Outside the measured range the nearest measured value is returned.
+    """
+    clean = _clean_profile(df)
     if clean.empty:
         return float("nan")
     if target <= clean["Depth"].iloc[0]:
         return float(clean["Hardness_HV"].iloc[0])
     if target >= clean["Depth"].iloc[-1]:
         return float(clean["Hardness_HV"].iloc[-1])
+
     for i in range(1, len(clean)):
         d1, h1 = clean.loc[i - 1, "Depth"], clean.loc[i - 1, "Hardness_HV"]
-        d2, h2 = clean.loc[i,     "Depth"], clean.loc[i,     "Hardness_HV"]
+        d2, h2 = clean.loc[i, "Depth"], clean.loc[i, "Hardness_HV"]
         if d1 <= target <= d2:
             return float(h1) if d2 == d1 else float(h1 + (target - d1) * (h2 - h1) / (d2 - d1))
     return float("nan")
 
 
-def _core_factor(is_root: bool) -> int:
-    """Root samples: core depth = CHD × 5. All others: CHD × 3."""
-    return 5 if is_root else 3
+def core_factor(is_root: bool) -> int:
+    """Root samples evaluate core hardness at CHD x 5, all others at CHD x 3."""
+    return CORE_FACTOR_ROOT if is_root else CORE_FACTOR_OTHER
 
 
 def calculate_core_hardness(
-    df_per_depth: pd.DataFrame,
-    df_measurements: pd.DataFrame,
+    per_depth: pd.DataFrame,
+    measurements: pd.DataFrame,
     chd: float,
     is_root: bool,
-) -> dict:
+) -> CoreHardness:
     """
-    Calculate core hardness at CHD × factor.
+    Core hardness at CHD x factor.
 
-    If the measured profile is too short, falls back to the average hardness
-    at the deepest measured depth level.
+    When the measured profile does not reach that depth, fall back to the
+    average hardness at the deepest measured level and say so in the note.
     """
-    factor = _core_factor(is_root)
-    empty = {
-        "Root":                     "Yes" if is_root else "No",
-        "Core factor":              factor,
-        "Required core depth (mm)": None,
-        "Max measured depth (mm)":  None,
-        "Core hardness (HV)":       None,
-        "Profile reaches core":     None,
-        "Core hardness note":       None,
-    }
+    factor = core_factor(is_root)
 
     if np.isnan(chd):
-        return empty
+        return CoreHardness(is_root=is_root, factor=factor)
 
     required = round(chd * factor, 3)
-    clean = df_per_depth[["Depth", "Hardness_HV"]].dropna().sort_values("Depth")
+    clean = _clean_profile(per_depth)
     if clean.empty:
-        return {**empty, "Required core depth (mm)": required}
+        return CoreHardness(is_root=is_root, factor=factor, required_depth=required)
 
     max_depth = float(clean["Depth"].max())
-    result = {**empty, "Required core depth (mm)": required, "Max measured depth (mm)": round(max_depth, 3)}
 
     if max_depth >= required:
-        hv = _interpolate_at_depth(clean, required)
-        result["Core hardness (HV)"]   = round(hv, 1) if not np.isnan(hv) else None
-        result["Profile reaches core"] = "Yes"
-        result["Core hardness note"]   = f"Interpolated at {required} mm (CHD × {factor})"
-    else:
-        deepest = df_measurements.loc[
-            df_measurements["Depth"] == float(df_measurements["Depth"].max()), "Hardness_HV"
-        ].dropna()
-        if not deepest.empty:
-            n = len(deepest)
-            result["Core hardness (HV)"]   = round(float(deepest.mean()), 1)
-            result["Profile reaches core"] = "No"
-            result["Core hardness note"]   = (
-                f"Profile too short: required {required} mm, measured to {max_depth} mm — "
-                f"average of {n} measurement{'s' if n != 1 else ''} at deepest level"
-            )
+        return CoreHardness(
+            is_root=is_root,
+            factor=factor,
+            required_depth=required,
+            max_measured_depth=round(max_depth, 3),
+            hardness=_round_or_none(interpolate_at_depth(clean, required)),
+            reaches_core=True,
+            note=f"Interpolated at {required} mm (CHD × {factor})",
+        )
 
-    return result
+    deepest = measurements.loc[
+        measurements["Depth"] == float(measurements["Depth"].max()), "Hardness_HV"
+    ].dropna()
+    if deepest.empty:
+        return CoreHardness(
+            is_root=is_root,
+            factor=factor,
+            required_depth=required,
+            max_measured_depth=round(max_depth, 3),
+        )
+
+    count = len(deepest)
+    return CoreHardness(
+        is_root=is_root,
+        factor=factor,
+        required_depth=required,
+        max_measured_depth=round(max_depth, 3),
+        hardness=_round_or_none(deepest.mean()),
+        reaches_core=False,
+        note=(
+            f"Profile too short: required {required} mm, measured to {max_depth} mm — "
+            f"average of {count} measurement{'s' if count != 1 else ''} at deepest level"
+        ),
+    )
 
 
 def calculate_stats(
-    df_per_depth: pd.DataFrame,
-    df_measurements: pd.DataFrame,
+    per_depth: pd.DataFrame,
+    measurements: pd.DataFrame,
     hardness_depth: float,
     is_root: bool,
     include_core: bool = True,
-) -> dict:
-    """Surface hardness, spread, and optionally core hardness."""
-    w = df_per_depth["Hardness_HV"].dropna()
-    stats: dict = {}
-
-    if not w.empty:
-        stats = {
-            "Surface hardness (HV)": round(w.iloc[:3].mean(), 1),
-            "Spread (HV)":           round(w.max() - w.min(), 1),
-            "StDev (HV)":            round(w.std(), 2),
-            "Measurement points":    len(w),
-        }
-
-    if include_core:
-        stats.update(calculate_core_hardness(df_per_depth, df_measurements, hardness_depth, is_root))
-
-    return stats
-
-
-# =============================================================================
-# 5. NHD-SPECIFIC CALCULATIONS
-# =============================================================================
-
-def _nhd_core_din(df_per_depth: pd.DataFrame) -> dict:
-    """DIN core hardness: average of HV interpolated at 2, 2.5 and 3 mm."""
-    clean = df_per_depth[["Depth", "Hardness_HV"]].dropna().sort_values("Depth")
-    per_depth: dict = {}
-    values: list[float] = []
-
-    for depth in NHD_DIN_CORE_DEPTHS:
-        hv = _interpolate_at_depth(clean, depth)
-        label = NHD_CORE_LABELS[depth]
-        per_depth[label] = None if np.isnan(hv) else round(hv, 1)
-        if not np.isnan(hv):
-            values.append(hv)
-
-    core = round(sum(values) / len(values), 1) if values else float("nan")
-    return {
-        "Core hardness (HV)": None if np.isnan(core) else core,
-        **per_depth,
-        "Core measurements":  len(values),
-    }
-
-
-def calculate_nhd_threshold(norm: str, df_profile: pd.DataFrame) -> dict:
-    """Return the NHD threshold value and metadata for ISO or DIN."""
-    if norm == NHD_NORM_ISO:
-        return {
-            "Norm":               NHD_NORM_ISO,
-            "NHD threshold (HV)": NHD_ISO_THRESHOLD,
-            "Core hardness (HV)": None,
-            "Threshold note":     f"Fixed ISO value: {NHD_ISO_THRESHOLD:.0f} HV",
-        }
-
-    core_info = _nhd_core_din(df_profile)
-    core = core_info.get("Core hardness (HV)")
-
-    if core is None:
-        return {
-            "Norm":               NHD_NORM_DIN,
-            "NHD threshold (HV)": None,
-            "Core hardness (HV)": None,
-            "Threshold note":     "Core hardness could not be determined at 2 / 2.5 / 3 mm",
-            **{k: v for k, v in core_info.items() if k != "Core hardness (HV)"},
-        }
-
-    threshold = round(core + NHD_DIN_CORE_OFFSET, 1)
-    return {
-        "Norm":               NHD_NORM_DIN,
-        "NHD threshold (HV)": threshold,
-        "Core hardness (HV)": core,
-        "Threshold note":     (
-            f"DIN: core hardness ({core} HV) + {NHD_DIN_CORE_OFFSET:.0f} HV "
-            f"(avg. at 2, 2.5 and 3 mm)"
-        ),
-        **{k: v for k, v in core_info.items() if k != "Core hardness (HV)"},
-    }
-
-
-def calculate_surface_hardness(df_measurements: pd.DataFrame) -> dict:
-    """Average surface hardness from a surface file (typically 3 indents)."""
-    w = df_measurements["Hardness_HV"].dropna() if not df_measurements.empty else pd.Series([], dtype=float)
-    if w.empty:
-        return {"Surface hardness (HV)": None, "Surface measurement count": 0}
-    return {
-        "Surface hardness (HV)":     round(float(w.mean()), 1),
-        "Surface measurement count": int(len(w)),
-        "Surface min (HV)":          round(float(w.min()), 1),
-        "Surface max (HV)":          round(float(w.max()), 1),
-    }
-
-
-# =============================================================================
-# 6. EXCEL EXPORT
-# =============================================================================
-
-@dataclass
-class ProfileChartOptions:
-    """Chart settings for embedding a hardness profile next to the data table."""
-    threshold: float
-    threshold_label: str = "Threshold"
-    result_depth: float | None = None
-    result_label: str = "Depth"
-    depth_min: float | None = None
-    depth_max: float | None = None
-    core_depth: float | None = None
-    title: str = ""
-
-
-def build_profile_chart_png(df: pd.DataFrame, options: ProfileChartOptions) -> bytes:
-    """Render a hardness profile chart as PNG bytes (for Excel embedding)."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    clean = df[["Depth", "Hardness_HV"]].dropna().sort_values("Depth")
-    fig, ax = plt.subplots(figsize=(7.5, 3.8), dpi=120)
-
-    ax.plot(
-        clean["Depth"], clean["Hardness_HV"],
-        color="#1F4E79", marker="o", markersize=4, linewidth=2,
-        label=COLUMN_LABELS["Hardness_HV"],
-    )
-    ax.axhline(
-        options.threshold, color="red", linestyle="--", linewidth=1.5,
-        label=f"{options.threshold_label} ({options.threshold:g} HV)",
+) -> SampleStats:
+    """Surface hardness, spread, standard deviation, and optionally core hardness."""
+    values = per_depth["Hardness_HV"].dropna()
+    core = (
+        calculate_core_hardness(per_depth, measurements, hardness_depth, is_root)
+        if include_core
+        else None
     )
 
-    if options.depth_min is not None and options.depth_max is not None:
-        ax.axvspan(options.depth_min, options.depth_max, color="#4CAF50", alpha=0.12)
-        ax.axvline(
-            options.depth_min, color="#F57C00", linestyle="--", linewidth=1.2,
-            label=f"min ({options.depth_min:g} mm)",
-        )
-        ax.axvline(
-            options.depth_max, color="#F57C00", linestyle="--", linewidth=1.2,
-            label=f"max ({options.depth_max:g} mm)",
-        )
+    if values.empty:
+        return SampleStats(core=core)
 
-    if options.core_depth is not None and not np.isnan(options.core_depth):
-        ax.axvline(
-            options.core_depth, color="#2E7D32", linestyle=":", linewidth=1.5,
-            label=f"Core ({options.core_depth:g} mm)",
-        )
-
-    if options.result_depth is not None and not np.isnan(options.result_depth):
-        in_spec = (
-            options.depth_min is None
-            or options.depth_max is None
-            or check_depth_within_limits(options.result_depth, options.depth_min, options.depth_max) == "Yes"
-        )
-        color = "#2E7D32" if in_spec else "#C62828"
-        ax.axvline(
-            options.result_depth, color=color, linestyle="-", linewidth=2.2,
-            label=f"{options.result_label} ({options.result_depth:g} mm)",
-        )
-
-    ax.set_title(options.title or "Hardness profile")
-    ax.set_xlabel(COLUMN_LABELS["Depth"])
-    ax.set_ylabel(COLUMN_LABELS["Hardness_HV"])
-    ax.grid(True, alpha=0.3)
-    ax.legend(loc="best", fontsize=8)
-
-    buffer = io.BytesIO()
-    fig.savefig(buffer, format="png", bbox_inches="tight")
-    plt.close(fig)
-    return buffer.getvalue()
+    return SampleStats(
+        surface_hardness=_round_or_none(values.iloc[:3].mean()),
+        spread=_round_or_none(values.max() - values.min()),
+        st_dev=_round_or_none(values.std(), 2),
+        point_count=len(values),
+        core=core,
+    )
 
 
-def _embed_profile_chart(ws, df: pd.DataFrame, options: ProfileChartOptions) -> None:
-    """Place a profile chart image to the right of the data table on a worksheet."""
-    from openpyxl.drawing.image import Image as XLImage
-
-    img = XLImage(io.BytesIO(build_profile_chart_png(df, options)))
-    img.width = 540
-    img.height = 285
-    anchor_col = get_column_letter(len(df.columns) + 2)
-    ws.add_image(img, f"{anchor_col}1")
-
-
-def make_excel_report(
-    data: dict[str, pd.DataFrame],
-    summary: pd.DataFrame,
-    charts: dict[str, ProfileChartOptions] | None = None,
-) -> bytes:
-    """
-    Build an Excel workbook in memory.
-      Sheet 1 : summary table with formatted header.
-      Sheet N : averaged-per-depth data for each sample, with optional profile chart.
-    """
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        summary.to_excel(writer, sheet_name="Summary", index=False)
-        for name, df in data.items():
-            df.to_excel(writer, sheet_name=name[:31], index=False)
-
-    buffer.seek(0)
-    from openpyxl import load_workbook
-    wb = load_workbook(buffer)
-    ws = wb["Summary"]
-
-    fill = PatternFill("solid", fgColor="1F4E79")
-    font = Font(bold=True, color="FFFFFF")
-    for cell in ws[1]:
-        cell.fill = fill
-        cell.font = font
-        cell.alignment = Alignment(horizontal="center")
-    for column in ws.columns:
-        width = max(len(str(c.value or "")) for c in column) + 4
-        ws.column_dimensions[column[0].column_letter].width = min(width, 40)
-
-    if charts:
-        for name, df in data.items():
-            sheet_name = name[:31]
-            if sheet_name in wb.sheetnames and name in charts:
-                _embed_profile_chart(wb[sheet_name], df, charts[name])
-
-    out = io.BytesIO()
-    wb.save(out)
-    return out.getvalue()
-
-
-# =============================================================================
-# 7. HELPERS
-# =============================================================================
-
-def with_display_labels(df: pd.DataFrame) -> pd.DataFrame:
-    """Rename internal column names to human-readable display labels."""
-    return df.rename(columns={k: v for k, v in COLUMN_LABELS.items() if k in df.columns})
+def is_depth_within_limits(depth: float, min_mm: float, max_mm: float) -> bool | None:
+    """True/False whether a depth is within limits; None when the depth is unknown."""
+    if depth is None or np.isnan(depth):
+        return None
+    return min_mm <= depth <= max_mm
 
 
 def format_depth(value: float) -> float | None:
-    """Round to 3 decimal places; return None for NaN."""
-    return round(value, 3) if not np.isnan(value) else None
+    """Round a depth to 3 decimals; None for NaN."""
+    return _round_or_none(value, 3)
 
 
-def check_depth_within_limits(depth: float, min_mm: float, max_mm: float) -> str:
-    """Return whether a depth value falls within the configured min/max range."""
-    if np.isnan(depth):
-        return "—"
-    if depth < min_mm or depth > max_mm:
-        return "No"
-    return "Yes"
+# =============================================================================
+# 7. NHD CALCULATIONS (ISO / DIN)
+# =============================================================================
+
+def calculate_din_core_hardness(profile: pd.DataFrame) -> NhdCoreHardness:
+    """DIN core hardness: the average of the hardness at 2, 2.5 and 3 mm."""
+    clean = _clean_profile(profile)
+    per_depth: dict[float, float | None] = {}
+    values: list[float] = []
+
+    for depth in NHD_DIN_CORE_DEPTHS:
+        hv = interpolate_at_depth(clean, depth)
+        per_depth[depth] = _round_or_none(hv)
+        if not np.isnan(hv):
+            values.append(hv)
+
+    average = round(sum(values) / len(values), 1) if values else None
+    return NhdCoreHardness(hardness=average, per_depth=per_depth, count=len(values))
 
 
-def calculate_nhd_depths(df_profile: pd.DataFrame) -> dict[str, float]:
-    """Return raw NHD depth (mm) for ISO and DIN on the same profile."""
+def calculate_nhd_threshold(norm: str, profile: pd.DataFrame) -> NhdThreshold:
+    """Return the NHD threshold and how it was determined, for ISO or DIN."""
+    if norm == NHD_NORM_ISO:
+        return NhdThreshold(
+            norm=NHD_NORM_ISO,
+            threshold=NHD_ISO_THRESHOLD,
+            core_hardness=None,
+            note=f"Fixed ISO value: {NHD_ISO_THRESHOLD:.0f} HV",
+        )
+
+    core = calculate_din_core_hardness(profile)
+    if core.hardness is None:
+        return NhdThreshold(
+            norm=NHD_NORM_DIN,
+            threshold=None,
+            core_hardness=None,
+            note="Core hardness could not be determined at 2 / 2.5 / 3 mm",
+            core=core,
+        )
+
+    raw = core.hardness + NHD_DIN_CORE_OFFSET
+    threshold = _round_to_nearest(raw, NHD_DIN_THRESHOLD_STEP)
+    return NhdThreshold(
+        norm=NHD_NORM_DIN,
+        threshold=threshold,
+        core_hardness=core.hardness,
+        note=(
+            f"DIN: core hardness ({core.hardness} HV) + {NHD_DIN_CORE_OFFSET:.0f} HV "
+            f"= {raw:g} HV, rounded to {threshold:g} HV "
+            f"(avg. at 2, 2.5 and 3 mm)"
+        ),
+        core=core,
+    )
+
+
+def calculate_nhd_depths(profile: pd.DataFrame) -> dict[str, float]:
+    """NHD depth (mm) for both ISO and DIN on the same profile."""
     depths: dict[str, float] = {}
     for norm in (NHD_NORM_ISO, NHD_NORM_DIN):
-        info = calculate_nhd_threshold(norm, df_profile)
-        threshold = info.get("NHD threshold (HV)")
+        info = calculate_nhd_threshold(norm, profile)
         depths[norm] = (
-            calculate_hardness_depth(df_profile, threshold)
-            if threshold is not None
+            calculate_hardness_depth(profile, info.threshold)
+            if info.threshold is not None
             else float("nan")
         )
     return depths
+
+
+def calculate_surface_hardness(measurements: pd.DataFrame) -> SurfaceStats:
+    """Average surface hardness from a surface file (typically 3 indents)."""
+    if measurements.empty or "Hardness_HV" not in measurements.columns:
+        return SurfaceStats()
+    values = measurements["Hardness_HV"].dropna()
+    if values.empty:
+        return SurfaceStats()
+    return SurfaceStats(
+        hardness=_round_or_none(values.mean()),
+        count=int(len(values)),
+        minimum=_round_or_none(values.min()),
+        maximum=_round_or_none(values.max()),
+    )
