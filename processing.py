@@ -23,9 +23,10 @@ Sections:
   7. NHD calculations (ISO / DIN)
 """
 
+import math
 from dataclasses import dataclass
 from typing import NamedTuple
-import math
+
 import numpy as np
 import pandas as pd
 
@@ -108,9 +109,9 @@ ISO_18203_SHD_DEFAULT_MIN_HV = 550
 @dataclass(frozen=True)
 class HardnessMode:
     """
-    Describes one measurement type. CHD and SHD share the same workflow and
-    differ only in the values below, so adding a similar mode means adding a
-    HardnessMode here -- no new workflow code.
+    One measurement type. CHD and SHD run the same workflow and differ only in
+    these values, so a similar new type means adding a HardnessMode here and
+    nothing else.
     """
     key: str                 # short id, also used as the session-state prefix
     title: str
@@ -184,16 +185,14 @@ NHD_MODE = HardnessMode(
 # =============================================================================
 # 3. HV TO HRC CONVERSION
 # =============================================================================
-# Reproduces the conversion used in the lab Excel workbook:
+# Transcribed from the lab Excel workbook, kept here verbatim so the numbers
+# below can be checked against their source:
 #
 #   =IF(AND(HV>80,5; HV<955,5);
 #       -1,31031796403352E-15*HV^6 + 4,79578103159063E-12*HV^5
 #       - 7,21935528323299E-09*HV^4 + 0,0000058011063950519*HV^3
 #       - 0,00273422762327684*HV^2 + 0,811591942224873*HV - 76,533188311938;
 #       NA())
-#
-# The polynomial is a curve fit, so it is only meaningful inside the range it
-# was fitted for. Outside it we return nothing, exactly like the NA() branch.
 
 HV_TO_HRC_COEFFICIENTS = (
     -1.31031796403352e-15,   # HV^6
@@ -205,14 +204,13 @@ HV_TO_HRC_COEFFICIENTS = (
     -7.65331883119380e+01,   # constant
 )
 
-# The guard built into the Excel formula itself.
+# The range the curve fit covers, straight from the formula.
 HV_TO_HRC_MIN = 80.5
 HV_TO_HRC_MAX = 955.5
 
-# Rockwell C is only defined from roughly 20 HRC upward (ISO 18265 / ASTM E140).
-# Below that the polynomial still produces a number, but a meaningless one -- it
-# turns negative for soft material. Reporting nothing beats reporting a wrong
-# value, so anything under this is left empty.
+# Rockwell C only exists from about 20 HRC up (ISO 18265 / ASTM E140). Below
+# that the polynomial still returns a number, but a meaningless one that goes
+# negative for soft material, so we report nothing instead.
 HRC_MIN_REPORTABLE = 20.0
 
 HRC_COLUMN = "Hardness_HRC"
@@ -220,13 +218,10 @@ HRC_COLUMN = "Hardness_HRC"
 
 def hv_to_hrc(hardness_hv) -> float | None:
     """
-    Convert a Vickers hardness (HV) to Rockwell C (HRC).
+    Convert Vickers (HV) to Rockwell C (HRC), rounded to one decimal.
 
-    Returns None, leaving the value empty, when either guard rejects it:
-      - outside 80.5 < HV < 955.5, where the curve fit does not apply at all;
-      - below 20 HRC (about 237 HV), where Rockwell C is not a defined scale.
-
-    Rounded to one decimal, as HRC is reported.
+    Returns None -- an empty value -- outside 80.5 < HV < 955.5, and below
+    20 HRC (about 237 HV). See the constants above for why.
     """
     if hardness_hv is None:
         return None
@@ -242,9 +237,9 @@ def add_hrc_column(df: pd.DataFrame) -> pd.DataFrame:
     """
     Add a Hardness_HRC column directly after Hardness_HV.
 
-    Every row is converted from the HV value on that same row. For rows that
-    hold an average (the per-depth table), that means the average is converted
-    -- not the other way around, since the conversion is not linear.
+    Each row is converted from the HV on that same row. For the per-depth table
+    that means the average is converted, not the average of conversions -- the
+    two differ, because the conversion is not linear.
     """
     if "Hardness_HV" not in df.columns or HRC_COLUMN in df.columns:
         return df
@@ -268,11 +263,11 @@ class LoadedSheet(NamedTuple):
 
 def find_data_start(df_raw: pd.DataFrame, auto: bool, fallback_row: int) -> tuple[int, str]:
     """
-    Return the 0-based row index where measurement data begins.
+    Return the 0-based row index where measurement data begins, and how it was
+    found.
 
-    Auto mode  : scans column 0 for the first value equal to 1 (sequence number).
-    Manual mode: uses fallback_row (a 1-based Excel row number).
-    Returns (index, human-readable description).
+    Auto mode scans column 0 for the first value equal to 1 (the sequence
+    number). Manual mode uses fallback_row, a 1-based Excel row number.
     """
     if auto:
         for i, row in df_raw.iterrows():
@@ -327,22 +322,35 @@ def process_sheet(excel_bytes, sheet_name: str, auto_start: bool, fallback_row: 
 
 
 def average_per_depth(df: pd.DataFrame) -> pd.DataFrame:
-    """Average hardness (and positions) across all indents at the same depth."""
+    """
+    Collapse the indents measured at one depth into a single row.
+
+    Hardness becomes their average, with the spread beside it: count, highest,
+    lowest, standard deviation. A single indent has no spread, so those three
+    stay empty rather than repeating the same number.
+
+    The positions from the Qness file (X, Y, Indent_spacing) are dropped: they
+    say where one indent sits, which means nothing once indents are combined.
+    They remain per indent in the measurements table.
+    """
     agg: dict = {
-        "Hardness_HV":  ("Hardness_HV", "mean"),
-        "Sample_count": ("Hardness_HV", "count"),
+        "Hardness_HV":    ("Hardness_HV", "mean"),
+        "Indent_count":   ("Hardness_HV", "count"),
+        "Hardness_max":   ("Hardness_HV", "max"),
+        "Hardness_min":   ("Hardness_HV", "min"),
+        "Hardness_stdev": ("Hardness_HV", "std"),
     }
-    for col in ("X", "Y", "Indent_spacing"):
-        if col in df.columns:
-            agg[col] = (col, "mean")
     if "Indent_load" in df.columns:
         agg["Indent_load"] = ("Indent_load", "first")
 
     result = df.groupby("Depth", as_index=False).agg(**agg)
     result["Hardness_HV"] = result["Hardness_HV"].round(1)
-    for col in ("X", "Y", "Indent_spacing"):
-        if col in result.columns:
-            result[col] = result[col].round(2)
+
+    single_indent = result["Indent_count"] <= 1
+    for column, digits in (("Hardness_max", 1), ("Hardness_min", 1), ("Hardness_stdev", 2)):
+        result[column] = result[column].astype(float).round(digits)
+        result.loc[single_indent, column] = np.nan
+
     result = result.sort_values("Depth").reset_index(drop=True)
     return add_hrc_column(result)
 
@@ -350,9 +358,8 @@ def average_per_depth(df: pd.DataFrame) -> pd.DataFrame:
 # =============================================================================
 # 5. RESULT OBJECTS
 # =============================================================================
-# These replace the label-keyed dictionaries this code used to return.
-# Attribute access (stats.core.hardness) fails loudly on a typo, where a
-# dictionary lookup would silently hand back None.
+# Results are objects, not dictionaries: stats.core.hardness raises on a typo,
+# where stats["core hardnes"] would quietly return None.
 
 @dataclass(frozen=True)
 class CoreHardness:
@@ -464,10 +471,10 @@ class ShdHardnessLimit:
 
 def iso_18203_shd_hardness_limit(min_surface_hardness: float) -> ShdHardnessLimit:
     """
-    Look up the SHD hardness limit from ISO 18203:2016 Table 1.
+    Look up the SHD hardness limit in ISO 18203:2016 Table 1.
 
-    Table bands are 5 HV apart; values that fall in those gaps are matched
-    after rounding to the nearest 5 HV (the usual Vickers reporting step).
+    The table's bands leave 5 HV gaps between them; a value landing in a gap is
+    matched after rounding to the nearest 5 HV.
     """
     hv = float(min_surface_hardness)
 
@@ -510,9 +517,8 @@ def calculate_hardness_depth(df: pd.DataFrame, threshold: float) -> float:
     """
     Calculate CHD / SHD / NHD by linear interpolation.
 
-    Finds the first point that drops below the threshold and interpolates
-    between it and the point before it. Returns the depth in mm, or NaN when
-    it cannot be determined.
+    Interpolates between the last point above the threshold and the first one
+    below it. Returns mm, or NaN when it cannot be determined.
     """
     clean = _clean_profile(df)
     if clean.empty:
@@ -531,7 +537,9 @@ def calculate_hardness_depth(df: pd.DataFrame, threshold: float) -> float:
     d2, h2 = clean.loc[idx, "Depth"], clean.loc[idx, "Hardness_HV"]
     if h2 == h1:
         return float("nan")
-    return round(d1 + (threshold - h1) * (d2 - d1) / (h2 - h1), 3)
+    # float() keeps this a plain Python number: pandas hands back numpy values,
+    # and those spread numpy types through every caller downstream.
+    return round(float(d1 + (threshold - h1) * (d2 - d1) / (h2 - h1)), 3)
 
 
 def interpolate_at_depth(df: pd.DataFrame, target: float) -> float:
@@ -570,8 +578,8 @@ def calculate_core_hardness(
     """
     Core hardness at CHD x factor.
 
-    When the measured profile does not reach that depth, fall back to the
-    average hardness at the deepest measured level and say so in the note.
+    If the profile does not reach that depth, falls back to the average at the
+    deepest measured level and says so in the note.
     """
     factor = core_factor(is_root)
 
@@ -650,10 +658,16 @@ def calculate_stats(
 
 
 def is_depth_within_limits(depth: float, min_mm: float, max_mm: float) -> bool | None:
-    """True/False whether a depth is within limits; None when the depth is unknown."""
+    """
+    True/False whether a depth is within limits; None when the depth is unknown.
+
+    The bool() matters: comparing numpy values gives numpy.bool_, and
+    `numpy.bool_(False) is False` is False. Callers use `is False` to tell
+    "outside limits" from "unknown", so a numpy bool would slip past them all.
+    """
     if depth is None or np.isnan(depth):
         return None
-    return min_mm <= depth <= max_mm
+    return bool(min_mm <= depth <= max_mm)
 
 
 def format_depth(value: float) -> float | None:

@@ -26,10 +26,15 @@ COLUMN_LABELS = {
     "Hardness_HRC":   "Hardness (HRC)",
     "Indent_load":    "Indent load",
     "Depth":          "Distance from edge (mm)",
+    # Indent positions, as read from the Qness file (measurements table only)
     "Indent_spacing": "X distance from reference",
     "X":              "Relative X position",
     "Y":              "Relative Y position",
-    "Sample_count":   "Number of measurements",
+    # Spread of the indents at one depth (per-depth table only)
+    "Indent_count":   "Number of indents",
+    "Hardness_max":   "Highest (HV)",
+    "Hardness_min":   "Lowest (HV)",
+    "Hardness_stdev": "St. dev (HV)",
 }
 
 # Axis titles for the hardness profile charts

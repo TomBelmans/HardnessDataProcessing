@@ -36,6 +36,8 @@ threshold, by linear interpolation between the two surrounding measurements.
 | [`processing.py`](processing.py) | ~740 | All calculations. No Streamlit, no Excel — pure data in, data out. |
 | [`export.py`](export.py) | ~180 | The Excel report: formatted summary sheet, one data sheet per sample, embedded chart images. |
 | [`labels.py`](labels.py) | ~75 | Every piece of user-facing text: column labels, formatting helpers, dropdown placeholders. |
+| [`database.py`](database.py) | ~230 | Archiving a downloaded report. Optional: without credentials the app behaves exactly as before. |
+| [`supabase/schema.sql`](supabase/schema.sql) | ~230 | The whole database in one file. Safe to re-run: it creates what is missing and corrects what is out of date. |
 
 ### How the modules depend on each other
 
@@ -47,13 +49,17 @@ flowchart BT
     PROC["<b>processing.py</b><br/>calculations"]
     LAB["<b>labels.py</b><br/>user-facing text"]
 
+    DB["<b>database.py</b><br/>archiving (optional)"]
+
     PAGES --> UI
     PAGES --> PROC
     UI --> EXP
     UI --> PROC
     UI --> LAB
+    UI --> DB
     EXP --> PROC
     EXP --> LAB
+    DB --> EXP
 
     style PROC fill:#1F4E79,color:#fff
     style LAB fill:#1F4E79,color:#fff
@@ -115,6 +121,48 @@ Three things in that picture are easy to get wrong, so they are worth spelling o
 3. **Everything is calculated once** into a `SampleResult`. The table, the chart
    and the export all read from it. Change a calculation in one place and all
    three follow.
+
+## Archiving reports (optional)
+
+Every time someone downloads an Excel report, a copy of what it contained is
+stored: the Summary rows, the per-depth table, the raw indents, and the profile
+chart images. It runs in the background and says nothing when it works.
+
+**This is entirely optional.** With no credentials configured the app behaves
+exactly as it always has — nothing is stored, and nothing is said about it.
+
+To switch it on:
+
+1. Create a database project, run [`supabase/schema.sql`](supabase/schema.sql)
+   in the SQL editor, and create a **private** storage bucket named
+   `hardness-charts`. Run that file again whenever it changes — it is written
+   to be safe to re-apply to a database that already holds data.
+2. Create a `.env` file in the project root with the settings below. It is
+   gitignored and must stay that way — the key it holds bypasses row-level
+   security, so it belongs on the server and nowhere else.
+
+```
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_SERVICE_KEY=your-service-role-or-secret-key
+SUPABASE_BUCKET=hardness-charts
+SUPABASE_BUCKET_MAX_MB=50
+```
+
+Plain `KEY=value` lines only. `#` starts a comment, but section headers like
+`[supabase]` and `key: value` are TOML, not .env, and will not parse.
+
+Two things are deliberate about the design:
+
+- **A failure never costs you the report.** The browser already has the file
+  before any of this runs. If archiving fails, you are told, and that is all.
+- **Chart images are a rolling window.** The bucket is held at 50 MB: when a
+  new image does not fit, the oldest images are deleted to make room.
+  Measurements are never evicted — the numbers are what you cannot regenerate,
+  the pictures can be rebuilt from them. Change the ceiling with
+  `SUPABASE_BUCKET_MAX_MB`.
+
+[`database.py`](database.py) is the only module that knows where reports go.
+The rest of the app calls `save_report()` and never names a provider.
 
 ## Key rules in the calculations
 

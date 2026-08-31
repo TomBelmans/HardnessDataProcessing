@@ -28,6 +28,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import database
 import labels
 from export import (
     COLOR_IN_SPEC, COLOR_LIMIT, COLOR_OUT_OF_SPEC, COLOR_PROFILE, COLOR_SPEC_BAND,
@@ -51,9 +52,8 @@ NO_DATA_ERROR = "No data loaded. Check the start row setting or the sheet select
 # =============================================================================
 # 1. SESSION-STATE KEYS
 # =============================================================================
-# Streamlit identifies every widget by a string key. Building those strings by
-# hand is error-prone: a typo silently creates a second widget that forgets its
-# value instead of raising an error. Always build keys through _key().
+# Streamlit identifies widgets by a string key. A typo does not raise -- it
+# silently creates a second widget that forgets its value. Always use _key().
 
 def _key(prefix: str, *parts) -> str:
     """Build a session-state key, e.g. _key('chd', 'sheet', 3) -> 'chd_sheet_3'."""
@@ -104,8 +104,8 @@ def load_uploaded_files(uploaded_files) -> tuple[dict[str, bytes], dict[str, lis
     """
     Read every uploaded file into memory and list its sheet names.
 
-    Uses getvalue() rather than read(): Streamlit reuses the same file object
-    across reruns, so read() would return empty bytes the second time.
+    getvalue(), not read(): Streamlit reuses the same file object across
+    reruns, so read() returns empty bytes the second time.
     """
     file_bytes: dict[str, bytes] = {}
     file_sheets: dict[str, list[str]] = {}
@@ -116,9 +116,8 @@ def load_uploaded_files(uploaded_files) -> tuple[dict[str, bytes], dict[str, lis
     return file_bytes, file_sheets
 
 
-# Streamlit reruns the whole script on every click. Caching keeps us from
-# re-parsing the same Excel sheet over and over. The cache key is the file
-# content itself, so editing and re-uploading a file invalidates it.
+# Streamlit reruns the whole script on every click, so cache the parsing. The
+# key is the file content, so re-uploading an edited file re-reads it.
 @st.cache_data(show_spinner=False)
 def load_sheet(file_bytes: bytes, sheet_name: str, auto_start: bool, fallback_row: int) -> LoadedSheet:
     """Cached wrapper around processing.process_sheet."""
@@ -140,9 +139,8 @@ def as_text(df: pd.DataFrame) -> pd.DataFrame:
     """
     Render every cell as text, for the raw sheet preview.
 
-    A Qness sheet mixes header text and measurement numbers in the same column.
-    Streamlit cannot convert such a column for display and falls back with an
-    error in the log, so we hand it plain strings instead.
+    A Qness sheet mixes header text and numbers in one column, which Streamlit
+    cannot display without logging an error. Strings avoid that.
     """
     return df.astype(object).where(df.notna(), "").astype(str)
 
@@ -181,6 +179,12 @@ class NhdSettings(NamedTuple):
     fallback_row: int
 
 
+# Whatever the sidebar of the current page returned. The parts shared by both
+# (depth_min, depth_max, auto_start, fallback_row) are all the export and
+# archiving code touches.
+Settings = HardnessSettings | NhdSettings
+
+
 def _render_depth_limits(prefix: str, label: str, min_default: float, max_default: float) -> tuple[float, float]:
     """The min/max depth inputs, shared by all three pages."""
     st.subheader("Depth limits")
@@ -214,12 +218,14 @@ def _render_import_settings(prefix: str) -> tuple[bool, int]:
 
 def _render_iso_18203_limit(prefix: str) -> tuple[float, float | None]:
     """
-    Minimum surface hardness input; the hardness limit comes from ISO 18203 Table 1.
+    Minimum surface hardness input; the limit comes from ISO 18203 Table 1.
 
-    All four numeric arguments of st.number_input must share one type, hence the
-    float() around the default. Returns (minimum surface hardness, hardness
-    limit); the limit is None when the value falls outside the table, which the
-    workflow reports in the main area rather than blanking the page here.
+    Returns (minimum surface hardness, hardness limit). The limit is None when
+    the value falls outside the table; the workflow reports that in the main
+    area rather than blanking the page from here.
+
+    The float() around the default is required: st.number_input rejects a mix
+    of int and float across value/min_value/max_value/step.
     """
     st.subheader("ISO 18203")
     min_surface = st.number_input(
@@ -620,7 +626,7 @@ def make_hardness_chart(
 
 def _render_depth_metric(label: str, depth: float, depth_min: float | None = None,
                          depth_max: float | None = None) -> None:
-    """A depth metric that turns red when it falls outside the configured limits."""
+    """A depth metric, red when outside the configured limits."""
     if depth is None or np.isnan(depth):
         st.metric(label, labels.EMPTY)
         return
@@ -678,20 +684,66 @@ def _render_summary(summary: pd.DataFrame, depth_columns: list[str], label: str,
 
 
 def _render_export(prefix: str, mode: HardnessMode, data: dict[str, pd.DataFrame],
-                   summary: pd.DataFrame, charts: dict[str, ProfileChartOptions]) -> None:
-    """The filename input and the download button, shared by all three pages."""
+                   summary: pd.DataFrame, charts: dict[str, ProfileChartOptions],
+                   settings: Settings, records: list[database.SampleRecord]) -> None:
+    """
+    The filename input and the download button, shared by all three pages.
+
+    st.download_button gives the browser the file at render time and returns
+    True on the rerun the click causes. So by the time we archive, the user
+    already has their copy and nothing here can take it away.
+    """
     st.divider()
     export_name = st.text_input(
         "Excel filename", value=mode.export_filename, key=_key(prefix, "export_filename"),
         help="Name for the downloaded .xlsx file (.xlsx is added automatically if omitted).",
     )
-    st.download_button(
+    file_name = safe_filename(export_name, mode.export_filename)
+    report_bytes = make_excel_report(data, summary, charts)
+
+    downloaded = st.download_button(
         label="⬇️ Download Excel report (.xlsx)",
-        data=make_excel_report(data, summary, charts),
-        file_name=safe_filename(export_name, mode.export_filename),
+        data=report_bytes,
+        file_name=file_name,
         mime=XLSX_MIME,
         key=_key(prefix, "download"),
     )
+
+    if downloaded:
+        _archive_report(mode, file_name, settings, records, report_bytes)
+
+
+def _archive_report(mode: HardnessMode, file_name: str, settings: Settings,
+                    records: list[database.SampleRecord], report_bytes: bytes) -> None:
+    """
+    Store the downloaded report in the background.
+
+    Silent when it works, and silent when no archive is configured. Deleting
+    old chart images to make room is normal and stays silent too. Only two
+    things are worth interrupting for, because both need someone to act.
+    """
+    if not database.is_configured():
+        return
+
+    with st.spinner("Archiving report..."):
+        try:
+            result = database.save_report(
+                mode_key=mode.key,
+                file_name=file_name,
+                settings=settings._asdict(),
+                samples=records,
+                report_bytes=report_bytes,
+            )
+        except Exception as error:
+            st.warning(f"The report was downloaded, but archiving it failed: {error}")
+            return
+
+    if result.charts_skipped:
+        st.warning(
+            f"The report was archived, but {result.charts_skipped} chart image(s) did not "
+            "fit in image storage even after clearing space. All measurements were stored, "
+            "and the charts can be regenerated from them."
+        )
 
 
 def _render_load_errors(errors: list[str]) -> None:
@@ -708,7 +760,7 @@ def _render_load_errors(errors: list[str]) -> None:
 
 @dataclass
 class SampleResult:
-    """One fully processed sample. Calculated once, then reused everywhere."""
+    """One processed sample. Calculated once, then reused by table, chart and export."""
     name: str
     link: SampleLink
     measurements: pd.DataFrame
@@ -903,12 +955,37 @@ def _build_export_charts(results: list[SampleResult], mode: HardnessMode,
     }
 
 
+def _sample_records(results: list[SampleResult], summary: pd.DataFrame,
+                    charts: dict[str, ProfileChartOptions], mode: HardnessMode,
+                    settings: HardnessSettings) -> list[database.SampleRecord]:
+    """Translate CHD / SHD results into the shape database.py stores."""
+    summary_rows = {row["Sample"]: row for row in summary.to_dict("records")}
+    return [
+        database.SampleRecord(
+            name=result.name,
+            source_file=result.link.file,
+            source_sheet=result.link.sheet,
+            summary=summary_rows.get(result.name, {}),
+            profile=result.per_depth,
+            indents=result.measurements,
+            location=result.link.location,
+            is_root=result.link.is_root if mode.show_root else None,
+            depth_mm=format_depth(result.depth),
+            within_limits=is_depth_within_limits(
+                result.depth, settings.depth_min, settings.depth_max,
+            ),
+            chart=charts.get(result.name),
+        )
+        for result in results
+    ]
+
+
 def render_hardness_workflow(mode: HardnessMode, settings: HardnessSettings) -> None:
     """
     The complete CHD / SHD page: upload → map → preview → results → export.
 
-    CHD and SHD run through this same function; everything that differs between
-    them comes from the HardnessMode passed in.
+    CHD and SHD share this one function; everything that differs comes from the
+    HardnessMode passed in.
     """
     prefix = mode.key
 
@@ -947,11 +1024,14 @@ def render_hardness_workflow(mode: HardnessMode, settings: HardnessSettings) -> 
         with tab:
             _render_sample_tab(result, mode, settings)
 
+    charts = _build_export_charts(results, mode, settings)
     _render_export(
         prefix, mode,
         {result.name: result.per_depth for result in results},
         summary,
-        _build_export_charts(results, mode, settings),
+        charts,
+        settings,
+        _sample_records(results, summary, charts, mode, settings),
     )
 
 
@@ -964,8 +1044,9 @@ class NhdResult:
     """One fully processed NHD sample: surface file plus depth profile."""
     name: str
     link: NhdSampleLink
-    surface: pd.DataFrame
-    profile: pd.DataFrame
+    surface: pd.DataFrame           # the surface file's individual indents
+    profile: pd.DataFrame           # the profile file, averaged per depth
+    profile_indents: pd.DataFrame   # the profile file's individual indents
     surface_stats: SurfaceStats
     threshold: NhdThreshold
     depths: dict[str, float]   # NHD depth per norm (ISO and DIN)
@@ -996,6 +1077,7 @@ def _load_nhd_samples(mapping: dict[str, NhdSampleLink], file_bytes: dict[str, b
             link=link,
             surface=surface.measurements,
             profile=profile.per_depth,
+            profile_indents=profile.measurements,
             surface_stats=calculate_surface_hardness(surface.measurements),
             threshold=calculate_nhd_threshold(settings.norm, profile.per_depth),
             depths=calculate_nhd_depths(profile.per_depth),
@@ -1140,6 +1222,36 @@ def _build_nhd_export_charts(results: list[NhdResult],
     }
 
 
+def _nhd_sample_records(results: list[NhdResult], summary: pd.DataFrame,
+                        charts: dict[str, ProfileChartOptions],
+                        settings: NhdSettings) -> list[database.SampleRecord]:
+    """
+    Translate NHD results into the shape database.py stores.
+
+    An NHD sample has two source files. The profile is the measurement series,
+    so source_file names that one; the surface indents go in beside them,
+    marked with their own source.
+    """
+    summary_rows = {row["Sample"]: row for row in summary.to_dict("records")}
+    return [
+        database.SampleRecord(
+            name=result.name,
+            source_file=result.link.profile_file,
+            source_sheet=result.link.profile_sheet,
+            summary=summary_rows.get(result.name, {}),
+            profile=result.profile,
+            indents=result.profile_indents,
+            depth_mm=format_depth(result.depths[settings.norm]),
+            within_limits=is_depth_within_limits(
+                result.depths[settings.norm], settings.depth_min, settings.depth_max,
+            ),
+            surface_indents=result.surface,
+            chart=charts.get(result.name),
+        )
+        for result in results
+    ]
+
+
 def render_nhd_workflow(mode: HardnessMode, settings: NhdSettings) -> None:
     """The complete NHD page: a surface file and a profile file per sample."""
     prefix = mode.key
@@ -1172,9 +1284,12 @@ def render_nhd_workflow(mode: HardnessMode, settings: NhdSettings) -> None:
         with tab:
             _render_nhd_sample_tab(result, settings)
 
+    charts = _build_nhd_export_charts(results, settings)
     _render_export(
         prefix, mode,
         {result.name: result.profile for result in results},
         summary,
-        _build_nhd_export_charts(results, settings),
+        charts,
+        settings,
+        _nhd_sample_records(results, summary, charts, settings),
     )
